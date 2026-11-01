@@ -18,6 +18,7 @@ import {
   createReportIntent,
   updateReportIntent,
   deleteReportIntent,
+  submitReportIntent,
   getReportIntent,
   listReportIntents,
   uploadReportIntentAttachments,
@@ -582,6 +583,46 @@ server.tool(
   async ({ draft_id }) => {
     try {
       const result = await deleteReportIntent(draft_id);
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify(result, null, 2),
+          },
+        ],
+      };
+    } catch (err: any) {
+      return {
+        content: [{ type: "text" as const, text: `Error: ${err.message}` }],
+        isError: true,
+      };
+    }
+  }
+);
+
+// ── Tool: submit_report_draft ─────────────────────────────────────
+server.tool(
+  "submit_report_draft",
+  "Submit a HAI report draft (report intent) to the program — converts the private draft into a real, immutable vulnerability report that enters the program's triage queue. IRREVERSIBLE: the report cannot be withdrawn freely or deleted after submission, and the draft leaves your drafts list. The draft must be in state 'ready_to_submit' and its description must contain a 'CVSS:3.1/... = X.X' severity line — the submit API takes no severity params, so severity enters through that line (HAI parsed it at analysis time); the call REFUSES drafts without one, and echoes the detected vector/score/rating in the result. Only use when the user has explicitly asked to submit that specific draft.",
+  {
+    draft_id: z.string().describe("The report intent (draft) ID to submit"),
+    severity_rating: z
+      .enum(["none", "low", "medium", "high", "critical"])
+      .optional()
+      .describe("Optional assertion of the expected rating — must match the CVSS line in the description or the call fails."),
+    confirm: z
+      .boolean()
+      .describe("Must be true — safety gate confirming the user explicitly asked to submit this draft."),
+  },
+  async ({ draft_id, severity_rating, confirm }) => {
+    try {
+      if (confirm !== true) {
+        return {
+          content: [{ type: "text" as const, text: "Refused: confirm must be true (the user must explicitly ask to submit this draft)." }],
+          isError: true,
+        };
+      }
+      const result = await submitReportIntent(draft_id, { severity_rating });
       return {
         content: [
           {

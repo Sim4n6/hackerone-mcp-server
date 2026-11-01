@@ -646,6 +646,21 @@ export async function submitReport(opts: {
   weakness_id?: string;
   structured_scope_id?: string;
 }) {
+  // Severity always enters the report: if the caller did not pass an explicit
+  // rating, derive it from the "CVSS:3.1/... = X.X" line in the report body;
+  // refuse to submit completely unscored text.
+  let severityRating = opts.severity_rating;
+  if (!severityRating) {
+    const detected = extractCvssFromText(opts.vulnerability_information);
+    if (!detected) {
+      throw new Error(
+        "No severity_rating given and no 'CVSS:3.1/... = X.X' line found in " +
+          "vulnerability_information. Pass severity_rating explicitly or add " +
+          "the CVSS line to the report text."
+      );
+    }
+    severityRating = detected.rating;
+  }
   const relationships: any = {
     program: {
       data: {
@@ -668,8 +683,8 @@ export async function submitReport(opts: {
   }
 
   const severity: any = {};
-  if (opts.severity_rating) {
-    severity.rating = opts.severity_rating;
+  if (severityRating) {
+    severity.rating = severityRating;
   }
 
   const body = {
@@ -680,7 +695,7 @@ export async function submitReport(opts: {
         title: opts.title,
         vulnerability_information: opts.vulnerability_information,
         impact: opts.impact ?? "",
-        severity_rating: opts.severity_rating,
+        severity_rating: severityRating,
       },
       relationships,
     },
@@ -749,9 +764,34 @@ export async function closeReport(reportId: string, message?: string) {
   };
 }
 
+// ── Severity helpers ──────────────────────────────────────────────
+// The report-intent submit endpoint accepts only the intent ID — severity
+// cannot be passed as a parameter there. It enters through the description:
+// HAI's analyze_cvss_metrics job parses the CVSS line, and the submitted
+// report carries the vector in its body. So we enforce and echo it instead.
+const SEVERITY_RE = /CVSS:3\.[01]\/((?:[A-Za-z]+:[A-Z]+)(?:\/[A-Za-z]+:[A-Z]+)*)\s*(?:=|→|:)\s*(10\.0|[0-9]+\.[0-9])/i;
+
+export function extractCvssFromText(text: string): {
+  vector: string;
+  score: number;
+  rating: string;
+} | null {
+  const m = text.match(SEVERITY_RE);
+  if (!m) return null;
+  const vector = `CVSS:3.1/${m[1].toUpperCase()}`;
+  const score = parseFloat(m[2]);
+  let rating = "none";
+  if (score >= 9.0) rating = "critical";
+  else if (score >= 7.0) rating = "high";
+  else if (score >= 4.0) rating = "medium";
+  else if (score > 0) rating = "low";
+  return { vector, score, rating };
+}
+
 // ── HAI report drafts (report intents) ────────────────────────────
 // Report intents are drafts processed by HAI (Report Assistant). They are
-// private to the hacker and never submitted to the program via these calls.
+// private to the hacker until submitReportIntent() converts one into a real
+// report — an explicit, irreversible step gated on state "ready_to_submit".
 function mapReportIntent(r: any) {
   const a = r.attributes ?? {};
   return {
@@ -789,6 +829,61 @@ export async function deleteReportIntent(id: string) {
   assertDraftsEnabled();
   await h1Delete(`/hackers/report_intents/${id}`);
   return { deleted_draft_id: id };
+}
+
+// Submit a draft (report intent) to the program, converting it into a real
+// vulnerability report. This is IRREVERSIBLE: the report goes to the program's
+// triage queue and can no longer be edited freely or deleted. The intent must
+// be in state "ready_to_submit" — the API rejects anything else (e.g.
+// "update_required"), which is the safety gate.
+//
+// Severity: the submit endpoint takes no severity params, so severity must
+// already be in the description as a "CVSS:3.1/... = X.X" line (HAI parsed it
+// at analysis time and the submitted report body carries it). We extract and
+// echo it, and REFUSE to submit a draft whose description has no CVSS line —
+// an unscored report must not go out. Pass severity_rating to assert the
+// expected rating; a mismatch with the description is an error.
+export async function submitReportIntent(
+  id: string,
+  opts: { severity_rating?: string } = {}
+) {
+  assertDraftsEnabled();
+
+  const intent = await getReportIntent(id);
+  const detected = extractCvssFromText(intent.description ?? "");
+  if (!detected) {
+    throw new Error(
+      `Draft ${id} has no "CVSS:3.1/... = X.X" line in its description. ` +
+        `Severity cannot be set via the submit API — add the CVSS line to the ` +
+        `description (update_report_draft), wait for ready_to_submit, then submit.`
+    );
+  }
+  if (opts.severity_rating && opts.severity_rating !== detected.rating) {
+    throw new Error(
+      `Severity mismatch on draft ${id}: description says "${detected.rating}" ` +
+        `(${detected.vector} = ${detected.score}) but "${opts.severity_rating}" was asserted. ` +
+        `Fix the description or pass the matching rating.`
+    );
+  }
+  if (intent.state !== "ready_to_submit") {
+    throw new Error(
+      `Draft ${id} is in state "${intent.state}", not "ready_to_submit". ` +
+        `Submitting now would be rejected by the API; poll get_report_draft until ready.`
+    );
+  }
+
+  const result = await h1PostRaw(`/hackers/report_intents/${id}/submit`, {});
+  const d = result?.data ?? {};
+  const a = d.attributes ?? {};
+  return {
+    submitted_draft_id: id,
+    intent_state: a.state, // per API docs: "submitted"; the response is the intent, not the report
+    title: a.title,
+    severity: detected,
+    note:
+      `Draft ${id} submitted with severity ${detected.rating} (${detected.vector} = ${detected.score}) — irreversible. ` +
+      `The new report ID is not returned by this endpoint; find it via search_reports with a distinctive title keyword.`,
+  };
 }
 
 // Update a draft's description in place via the API's PATCH endpoint. The
